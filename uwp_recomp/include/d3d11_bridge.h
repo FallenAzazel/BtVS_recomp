@@ -22,6 +22,18 @@ void SetVsyncEnabled(bool enabled);
 void SetSsaoEnabled(bool enabled);
 void SetHdrBloomEnabled(bool enabled);
 void SetCharRimSpecEnabled(bool enabled);
+void SetCharMeshDetailEnabled(bool enabled);
+void SetWorldDetailEnabled(bool enabled);
+void SetGodRaysEnabled(bool enabled);
+void SetAaCasEnabled(bool enabled);
+void SetContactShadowsEnabled(bool enabled);
+void SetSsrEnabled(bool enabled);
+void SetSsgiEnabled(bool enabled);
+void SetMissionFogEnabled(bool enabled);
+void SetRainFxEnabled(bool enabled);
+void SetMissionFogMapActive(bool active);
+void SetRainOutdoorMapActive(bool active);
+void SetBuffyMenuRender(bool active);
 
 // Lightweight UWP-safe 2D overlay drawing (640x480 virtual coordinates, auto-scaled to any resolution)
 void DrawOverlayRect(float x, float y, float w, float h, uint32_t argb);
