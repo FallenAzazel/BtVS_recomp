@@ -14,6 +14,15 @@ struct UwpConfig {
     bool     ssao                = true;
     bool     hdrBloom            = true;
     bool     charRimSpec         = true;
+    bool     charMeshDetail      = true;
+    bool     worldDetail         = true;
+    bool     godRays             = true;
+    bool     aaCas               = true;
+    bool     contactShadows      = true;
+    bool     ssr                 = true;
+    bool     ssgi                = true;
+    bool     missionFog          = true;
+    bool     rainFx              = true;
     bool     vsync               = true;
     bool     showFps             = false;
 };
@@ -28,6 +37,15 @@ UwpConfig& GetMutable();
 bool IsOpen();
 void SetOpen(bool open);
 void Toggle();
+
+// Native Options -> GRAPHICS submenu integration (uses Buffy's own gothic font & controls!)
+void EnterNativeGraphicsMenu();
+void ExitNativeGraphicsMenu();
+bool IsNativeGraphicsMenuOpen();
+int  GetItemCount();
+int  GetSelectedIndex();
+void GetItemText(int idx, char* outLabel, int labelCap, char* outValue, int valueCap);
+int  ConsumeNativeSfxEvent(); // 0=none, 1=move, 2=change/select, 3=back
 
 // Called each frame with current Xbox gamepad state (btns = XInput wButtons, ly = thumbstick Y)
 // Returns true if the overlay consumed input (so game should ignore controller this frame).
