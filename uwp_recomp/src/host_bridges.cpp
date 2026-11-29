@@ -23,6 +23,8 @@ extern void sub_001EE2A0(X86Context &ctx);
 extern void sub_001ECCF0(X86Context &ctx);
 extern void sub_00218F30(X86Context &ctx);
 extern void sub_00218F90(X86Context &ctx);
+extern void sub_00222470(X86Context &ctx);
+extern void sub_002226B0(X86Context &ctx);
 extern void sub_002229F0(X86Context &ctx);
 extern void sub_00225A00(X86Context &ctx);
 extern void sub_00223230(X86Context &ctx);
@@ -739,14 +741,20 @@ void RegisterAll() {
         bool isOutdoorRain =
             (lp.find("m00_spanishmission_1") != std::string::npos) ||
             (lp.find("m00_spanishmission_2") != std::string::npos) ||
+            (lp.find("m01_highschool_1") != std::string::npos) ||
             (lp.find("m02_bronze_0") != std::string::npos) ||
             (lp.find("m03_cemetery") != std::string::npos) ||
             (lp.find("m04_mausoleum_1") != std::string::npos) ||
             (lp.find("m07_docks") != std::string::npos) ||
+            (lp.find("m08_highschool_1") != std::string::npos) ||
             (lp.find("m10_sunken-church_0") != std::string::npos) ||
             (lp.find("m10_sunken-church_1") != std::string::npos) ||
             (lp.find("m11_dreamrealm") != std::string::npos);
         d3d11_bridge::SetRainOutdoorMapActive(isOutdoorRain);
+        bool isHighSchool =
+            (lp.find("m01_highschool") != std::string::npos) ||
+            (lp.find("m08_highschool") != std::string::npos);
+        d3d11_bridge::SetHorrorFlickerMapActive(isHighSchool);
       }
     }
     if (forWrite) {
@@ -2271,14 +2279,20 @@ void RegisterAll() {
         bool isOutdoorRain =
             (lp.find("m00_spanishmission_1") != std::string::npos) ||
             (lp.find("m00_spanishmission_2") != std::string::npos) ||
+            (lp.find("m01_highschool_1") != std::string::npos) ||
             (lp.find("m02_bronze_0") != std::string::npos) ||
             (lp.find("m03_cemetery") != std::string::npos) ||
             (lp.find("m04_mausoleum_1") != std::string::npos) ||
             (lp.find("m07_docks") != std::string::npos) ||
+            (lp.find("m08_highschool_1") != std::string::npos) ||
             (lp.find("m10_sunken-church_0") != std::string::npos) ||
             (lp.find("m10_sunken-church_1") != std::string::npos) ||
             (lp.find("m11_dreamrealm") != std::string::npos);
         d3d11_bridge::SetRainOutdoorMapActive(isOutdoorRain);
+        bool isHighSchool =
+            (lp.find("m01_highschool") != std::string::npos) ||
+            (lp.find("m08_highschool") != std::string::npos);
+        d3d11_bridge::SetHorrorFlickerMapActive(isHighSchool);
       }
     }
     DWORD actualDisp = disp;
@@ -3842,9 +3856,182 @@ void RegisterAll() {
     d3d11_bridge::SetBuffyMenuRender(false);
   });
 
+  // Native Main Menu integration: inject "Horror Mode: On/Off" (ID=0x9A)
+  // directly under "Start Game" in GUI::TMenuMain!
+  static constexpr uint32_t kHorrorBtnID = 0x9Au;
+  RegisterGuestFunc(
+      0x00222470u, [](X86Context &c) { // GUI::TMenuMain::OnLoad
+        uint32_t menu = c.ecx;
+        sub_00222470(c);
+
+        uint32_t existingBtn = 0;
+        uint32_t uFont = 0, fFont = 0;
+        int32_t startX = -100000;
+        std::vector<std::pair<int32_t, uint32_t>> nativeBtns;
+        for (uint32_t node = c.r32(menu + 0x30u); node && node < kXboxRamSize;
+             node = c.r32(node + 4u)) {
+          uint32_t ctrl = c.r32(node);
+          if (!ctrl || ctrl >= kXboxRamSize)
+            continue;
+          uint32_t vt = c.r32(ctrl);
+          uint32_t cid = c.r32(ctrl + 0x1Cu);
+          if (cid == kHorrorBtnID) {
+            existingBtn = ctrl;
+            continue;
+          }
+          if (vt == kTextBtnVtable) {
+            int32_t cx = static_cast<int32_t>(c.r32(ctrl + 0x08u));
+            int32_t cy = static_cast<int32_t>(c.r32(ctrl + 0x0Cu));
+            if (cy >= 100 && cy <= 420) {
+              if (startX == -100000)
+                startX = cx;
+              if (std::abs(cx - startX) <= 40) {
+                nativeBtns.push_back({cy, ctrl});
+                if (!uFont) {
+                  uFont = c.r32(ctrl + 0x3Cu);
+                  fFont = c.r32(ctrl + 0x40u);
+                }
+              }
+            }
+          }
+        }
+        if (nativeBtns.size() >= 2 && uFont) {
+          std::sort(nativeBtns.begin(), nativeBtns.end(),
+                    [](const auto &a, const auto &b) { return a.first < b.first; });
+          uint32_t startBtn = nativeBtns[0].second;
+          int32_t y0 = nativeBtns[0].first;
+          int32_t step = 46;
+
+          if (!g_nativeScratchVA)
+            g_nativeScratchVA = GuestHeapAlloc(256u, 16u);
+          uint32_t outPtrVA = g_nativeScratchVA + 128u;
+          uint32_t labelVA = g_nativeScratchVA + 192u;
+          std::strcpy(reinterpret_cast<char *>(c.ptr(labelVA)),
+                      config_ui::IsHorrorModeEnabled() ? "Horror Mode: On"
+                                                       : "Horror Mode: Off");
+
+          uint32_t sEax = c.eax, sEcx = c.ecx, sEdx = c.edx, sEbx = c.ebx,
+                   sEsi = c.esi, sEdi = c.edi, sEbp = c.ebp;
+
+          uint32_t horrorBtn = existingBtn;
+          bool createdNow = false;
+          if (!horrorBtn) {
+            c.w32(outPtrVA, 0u);
+            c.push32(c.r32(startBtn + 0x20u));
+            c.push32(menu);
+            c.push32(outPtrVA);
+            c.push32(kReturnSentinelVA);
+            sub_001EE2A0(c);
+            c.esp += 12u;
+            horrorBtn = c.r32(outPtrVA);
+            if (horrorBtn && horrorBtn < kXboxRamSize) {
+              createdNow = true;
+              c.w32(horrorBtn + 0x08u, c.r32(startBtn + 0x08u));
+              c.w32(horrorBtn + 0x0Cu, static_cast<uint32_t>(y0 + step));
+              c.w32(horrorBtn + 0x10u, c.r32(startBtn + 0x10u));
+              c.w32(horrorBtn + 0x14u, c.r32(startBtn + 0x14u));
+              c.w32(horrorBtn + 0x18u, 0u);
+              c.w32(horrorBtn + 0x1Cu, kHorrorBtnID);
+              c.w32(horrorBtn + 0x20u, c.r32(startBtn + 0x20u));
+              c.w32(horrorBtn + 0x28u, c.r32(startBtn + 0x28u));
+              c.w32(horrorBtn + 0x2Cu, c.r32(startBtn + 0x2Cu));
+              c.w32(horrorBtn + 0x30u, c.r32(startBtn + 0x30u));
+              c.w32(horrorBtn + 0x3Cu, uFont);
+              c.w32(horrorBtn + 0x40u, fFont);
+              c.w32(horrorBtn + 0x38u, uFont);
+              // TMenu::AddControl(horrorBtn) via vtable+0x64
+              uint32_t fnAdd = c.r32(c.r32(menu) + 0x64u);
+              c.ecx = menu;
+              c.push32(horrorBtn);
+              c.push32(kReturnSentinelVA);
+              CallGuestVA(c, fnAdd);
+            }
+          }
+
+          if (horrorBtn && horrorBtn < kXboxRamSize) {
+            // Update label & position all 5 buttons cleanly (Horror Mode right under Start Game!)
+            c.ecx = horrorBtn;
+            c.push32(labelVA);
+            c.push32(kReturnSentinelVA);
+            sub_001EE0A0(c);
+
+            c.w32(horrorBtn + 0x0Cu, static_cast<uint32_t>(y0 + step));
+            c.w32(horrorBtn + 0x18u, 0u);
+            c.w32(horrorBtn + 0x38u, uFont);
+            for (size_t i = 1; i < nativeBtns.size(); ++i) {
+              c.w32(nativeBtns[i].second + 0x0Cu,
+                    static_cast<uint32_t>(y0 + step * static_cast<int32_t>(i + 1)));
+            }
+
+            // Reorder control pointers in-place so tab/D-pad order puts Horror Mode
+            // directly after Start Game without mutating linked-list node pointers!
+            if (createdNow) {
+              std::vector<uint32_t> nodes;
+              int startIdx = -1, horrorIdx = -1;
+              for (uint32_t node = c.r32(menu + 0x30u); node && node < kXboxRamSize;
+                   node = c.r32(node + 4u)) {
+                uint32_t ctrl = c.r32(node);
+                if (ctrl == startBtn)
+                  startIdx = static_cast<int>(nodes.size());
+                if (ctrl == horrorBtn)
+                  horrorIdx = static_cast<int>(nodes.size());
+                nodes.push_back(node);
+              }
+              if (startIdx >= 0 && horrorIdx > startIdx + 1) {
+                for (int k = horrorIdx; k > startIdx + 1; --k) {
+                  c.w32(nodes[k], c.r32(nodes[k - 1]));
+                }
+                c.w32(nodes[startIdx + 1], horrorBtn);
+              }
+            }
+          }
+
+          c.eax = sEax;
+          c.ecx = sEcx;
+          c.edx = sEdx;
+          c.ebx = sEbx;
+          c.esi = sEsi;
+          c.edi = sEdi;
+          c.ebp = sEbp;
+        }
+      });
+
+  RegisterGuestFunc(
+      0x002226B0u,
+      [](X86Context &c) { // GUI::TMenuMain::OnMessage(ctrl, msg, p1, p2)
+        uint32_t ctrl = Arg(c, 1);
+        uint32_t msg = Arg(c, 2);
+        if (msg == 5u && ctrl && ctrl < kXboxRamSize &&
+            c.r32(ctrl + 0x1Cu) == kHorrorBtnID) {
+          bool on = config_ui::ToggleHorrorMode();
+          if (!g_nativeScratchVA)
+            g_nativeScratchVA = GuestHeapAlloc(256u, 16u);
+          uint32_t labelVA = g_nativeScratchVA + 192u;
+          std::strcpy(reinterpret_cast<char *>(c.ptr(labelVA)),
+                      on ? "Horror Mode: On" : "Horror Mode: Off");
+          uint32_t sEax = c.eax, sEcx = c.ecx, sEdx = c.edx, sEbx = c.ebx,
+                   sEsi = c.esi, sEdi = c.edi, sEbp = c.ebp;
+          c.ecx = ctrl;
+          c.push32(labelVA);
+          c.push32(kReturnSentinelVA);
+          sub_001EE0A0(c);
+          c.eax = sEax;
+          c.ecx = sEcx;
+          c.edx = sEdx;
+          c.ebx = sEbx;
+          c.esi = sEsi;
+          c.edi = sEdi;
+          c.ebp = sEbp;
+          RetStdcall(c, 16);
+          return;
+        }
+        sub_002226B0(c);
+      });
+
   RegisterGuestFunc(0x002229F0u, [](X86Context& c) { // GUI::TMenuMain::Render
     d3d11_bridge::SetBuffyMenuRender(true);
     d3d11_bridge::SetBuffyMenuRender(false); // sets g_inBuffyMenuFrame=true without stretching 3D Buffy/logo
+    d3d11_bridge::SetMainMenuFrame(true);
     sub_002229F0(c);
   });
 

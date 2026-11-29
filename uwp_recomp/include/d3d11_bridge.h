@@ -31,9 +31,12 @@ void SetSsrEnabled(bool enabled);
 void SetSsgiEnabled(bool enabled);
 void SetMissionFogEnabled(bool enabled);
 void SetRainFxEnabled(bool enabled);
+void SetHorrorModeEnabled(bool enabled);
 void SetMissionFogMapActive(bool active);
 void SetRainOutdoorMapActive(bool active);
+void SetHorrorFlickerMapActive(bool active);
 void SetBuffyMenuRender(bool active);
+void SetMainMenuFrame(bool active);
 
 // Lightweight UWP-safe 2D overlay drawing (640x480 virtual coordinates, auto-scaled to any resolution)
 void DrawOverlayRect(float x, float y, float w, float h, uint32_t argb);

@@ -1,5 +1,6 @@
 #include "d3d11_bridge.h"
 #include "uwp_config_ui.h"
+#include "xaudio2_bridge.h"
 #include "x86_cpu.h"
 #include <algorithm>
 #include <atomic>
@@ -47,6 +48,7 @@ struct alignas(16) CbPerDraw {
   float alphaParams[4]; // x=alphaMode (0=MOD, 1=SEL_TEX, 2=SEL_DIFF, 3=ONE)
   float
       charDetailParams[4]; // x=tessEnable, y=phongAlpha, z=microBump, w=sssWrap
+  float rtSize[4];         // x=backbufferWidth, y=backbufferHeight, z=0, w=0
 };
 
 struct CachedD3D11Tex {
@@ -120,6 +122,7 @@ struct alignas(16) CbPost {
                          // z=numShadowLights, w=0
   float shadowLightsV[4]
                      [4]; // xyz = view-space live lantern/torch pos, w = radius
+  float horrorParams[4];  // x=horrorEnabled(0/1), y=lightningFlash(0..1), z=outdoor(0..1), w=timeSec
 };
 static ID3D11VertexShader *g_vs = nullptr;
 static ID3D11VertexShader *g_vsTess = nullptr;
@@ -374,6 +377,7 @@ static bool InitShadersAndStates() {
       "    row_major float4x4 mTex1;\n"
       "    float4 alphaParams;\n"
       "    float4 charDetailParams;\n"
+      "    float4 rtSize;\n"
       "};\n"
       "struct VSIn {\n"
       "    float3 pos  : POSITION;\n"
@@ -813,6 +817,48 @@ static bool InitShadersAndStates() {
       "        float f = saturate((fogParams.y - i.viewPos.z) / denom);\n"
       "        c.rgb = lerp(fogColor.rgb, c.rgb, f);\n"
       "    }\n"
+      "    if (((uint)(alphaParams.w + 0.5f) & 64u) != 0u) {\n"
+      "        float lM = dot(c.rgb, float3(0.299f, 0.587f, 0.114f));\n"
+      "        float redPop = saturate((c.r - max(c.g, c.b) * 1.15f) * 3.0f);\n"
+      "        float3 ash = float3(lM, lM, lM) * float3(0.95f, 0.96f, 1.0f);\n"
+      "        // Keep menu text & silver highlights legible while deepening dark mist\n"
+      "        ash = lerp(pow(max(ash, 0.0f), 1.12f) * 0.85f, ash * 1.12f, smoothstep(0.15f, 0.45f, lM));\n"
+      "        c.rgb = lerp(ash, c.rgb, redPop);\n"
+      "        // Horror Main Menu: Realistic Lunar Eclipse Blood Moon preserving the native moon's real maria & crater detail (never on Buffy!)\n"
+      "        if (((uint)(alphaParams.w + 0.5f) & 128u) != 0u) {\n"
+      "            float2 rtRes = max(rtSize.xy, float2(1.0f, 1.0f));\n"
+      "            float2 uvS = i.pos.xy / rtRes;\n"
+      "            float aspS = max(rtRes.x / rtRes.y, 1.0f);\n"
+      "            float2 pS = float2((uvS.x - 0.5f) * aspS, uvS.y);\n"
+      "            float2 mC = float2(0.174f, 0.152f);\n"
+      "            float mR = 0.142f;\n"
+      "            float2 rel = pS - mC;\n"
+      "            float dM = length(rel);\n"
+      "            if (dM < mR * 1.15f && lM > 0.04f) {\n"
+      "                float2 mp = rel / mR;\n"
+      "                // Preserve 100% of the native moon texture's real craters & maria, boosting micro-contrast slightly\n"
+      "                float lumC = saturate((lM - 0.18f) * 1.32f);\n"
+      "                float craterContrast = smoothstep(0.05f, 0.92f, lumC);\n"
+      "                // Natural lunar eclipse umbra shading: slightly deeper mahogany on upper-right, brighter coral-red on lower-left\n"
+      "                float eclipseGrad = saturate(0.76f - mp.x * 0.22f + mp.y * 0.24f);\n"
+      "                float v = saturate(craterContrast * lerp(0.58f, 1.12f, eclipseGrad));\n"
+      "                // Authentic total-lunar-eclipse palette (zero blown-out white/yellow lava spots!):\n"
+      "                // Deep mahogany maria -> rich eclipse crimson -> warm coral-red highlands -> bright salmon-vermilion rim\n"
+      "                float3 colMaria = float3(0.20f, 0.016f, 0.010f);\n"
+      "                float3 colMid   = float3(0.72f, 0.075f, 0.025f);\n"
+      "                float3 colHigh  = float3(0.95f, 0.215f, 0.085f);\n"
+      "                float3 colRim   = float3(1.00f, 0.340f, 0.175f);\n"
+      "                float3 bmCol = lerp(colMaria, colMid, smoothstep(0.05f, 0.44f, v));\n"
+      "                bmCol = lerp(bmCol, colHigh, smoothstep(0.44f, 0.78f, v));\n"
+      "                bmCol = lerp(bmCol, colRim, smoothstep(0.78f, 1.00f, v));\n"
+      "                // Crisp limb transition with tight subtle crimson corona\n"
+      "                float discMask = smoothstep(mR * 1.15f, mR * 0.96f, dM);\n"
+      "                float3 haloCol = float3(0.45f, 0.028f, 0.015f) * lM * 1.10f;\n"
+      "                float3 finalMoon = lerp(haloCol, bmCol, smoothstep(mR * 1.02f, mR * 0.95f, dM));\n"
+      "                c.rgb = lerp(c.rgb, finalMoon, discMask * 0.97f);\n"
+      "            }\n"
+      "        }\n"
+      "    }\n"
       "    if (((uint)(alphaParams.w + 0.5f) & 4u) != 0u) c.a = 2.0f;\n"
       "    else if (((uint)(alphaParams.w + 0.5f) & 8u) != 0u) c.a = 1.0f;\n"
       "    return c;\n"
@@ -992,6 +1038,7 @@ static bool InitShadersAndStates() {
       "    float4 godRayParams;\n"
       "    float4 ssrGiParams;\n"
       "    float4 shadowLightsV[4];\n"
+      "    float4 horrorParams;\n"
       "};\n"
       "Texture2D t0 : register(t0);\n"
       "Texture2D t1 : register(t1);\n"
@@ -1135,10 +1182,17 @@ static bool InitShadersAndStates() {
       "}\n"
       "float4 PSComposite(PostVSOut i) : SV_TARGET {\n"
       "    float4 scene = t0.SampleLevel(sPnt, i.uv, 0);\n"
+      "    if (horrorParams.x > 0.5f && horrorParams.x < 1.5f) {\n"
+      "        float2 cDir = i.uv - 0.5f;\n"
+      "        float cR2 = dot(cDir, cDir);\n"
+      "        float2 caOff = cDir * smoothstep(0.14f, 0.55f, cR2) * 0.0040f;\n"
+      "        scene.r = t0.SampleLevel(sLin, saturate(i.uv + caOff), 0).r;\n"
+      "        scene.b = t0.SampleLevel(sLin, saturate(i.uv - caOff), 0).b;\n"
+      "    }\n"
       "    float3 col = scene.rgb;\n"
       "    float cd = (projExtra.z > 0.5f || fogVolParams.x > 0.5f || "
       "godRayParams.w > 0.5f || fogVolParams.w > 0.5f || ssrGiParams.x > 0.5f "
-      "|| ssrGiParams.y > 0.5f || ssrGiParams.w > 0.5f) ? "
+      "|| ssrGiParams.y > 0.5f || ssrGiParams.w > 0.01f || horrorParams.x > 0.5f) ? "
       "t3.SampleLevel(sPnt, i.uv, 0).r : 1.0f;\n"
       "    if (projExtra.z > 0.5f) {\n"
       "        if (cd < 0.9998f && cd > 0.0001f) {\n"
@@ -1843,6 +1897,200 @@ static bool InitShadersAndStates() {
       "    } else if (godRayParams.w > 0.5f) {\n"
       "        col = SoftShoulderToneMap(max(col, 0.0f));\n"
       "    }\n"
+      "    // Gothic Horror Mode: brooding distance gloom, flickering torch/lantern pools,\n"
+      "    // outdoor sheet lightning, bleach-bypass film grading (preserving warm fire & crimson),\n"
+      "    // shadow-weighted 35mm film grain & edge vignette.\n"
+      "    // Horror Mode Main Menu: Dripping Blood Moon (behind Buffy) + Storm Lightning + 35mm grain\n"
+      "    if (horrorParams.x > 1.5f) {\n"
+      "        float lFlash = horrorParams.y;\n"
+      "        float tM = horrorParams.w;\n"
+      "        float aspectM = max(invRes.y / max(invRes.x, 1e-5f), 1.0f);\n"
+      "        // Draw animated crimson blood tendrils & falling droplets below the moon (behind Buffy!)\n"
+      "        // on the Horror Main Menu (horrorParams.x > 2.5)!\n"
+      "        if (horrorParams.x > 2.5f && scene.a < 1.5f) {\n"
+      "            float2 pM = float2((i.uv.x - 0.5f) * aspectM, i.uv.y);\n"
+      "            float2 mC = float2(0.174f, 0.152f);\n"
+      "            float mR = 0.142f;\n"
+      "            float2 relM = pM - mC;\n"
+      "            float bloodMask = 0.0f;\n"
+      "            float bloodSpec = 0.0f;\n"
+      "            // Sparse, grungy dark-art blood runs, tapered needle-thin streaks & splatter spray behind Buffy\n"
+      "            if (abs(relM.x) < mR * 1.45f && relM.y > -mR * 1.25f && relM.y < 0.52f) {\n"
+      "                // Only 7 sparse, asymmetrically spaced vertical runs (wide natural gaps, no barcode/curtain!)\n"
+      "                static const float kDripX[7] = { -0.74f, -0.46f, -0.14f, -0.05f,  0.16f,  0.22f,  0.48f };\n"
+      "                static const float kDripL[7] = {  0.07f,  0.19f,  0.13f,  0.22f,  0.09f,  0.17f,  0.06f };\n"
+      "                static const float kDripW[7] = {  0.0014f, 0.0022f, 0.0015f, 0.0028f, 0.0016f, 0.0025f, 0.0014f };\n"
+      "                static const float kDripS[7] = {  0.06f,  0.045f, 0.07f,  0.04f,  0.065f, 0.05f,  0.075f };\n"
+      "                [unroll]\n"
+      "                for (int d = 0; d < 7; ++d) {\n"
+      "                    float dx0 = kDripX[d] * mR;\n"
+      "                    float rimY = sqrt(max(0.0f, mR * mR - dx0 * dx0));\n"
+      "                    float startY = rimY * 0.84f;\n"
+      "                    // Very gentle slow ooze\n"
+      "                    float cyc = frac(tM * kDripS[d] + (float)d * 0.37f);\n"
+      "                    float curLen = kDripL[d] * (0.78f + 0.22f * sin(cyc * 3.14159f));\n"
+      "                    float endY = rimY + curLen;\n"
+      "                    float dx = relM.x - dx0;\n"
+      "                    float tAlong = saturate((relM.y - startY) / max(endY - startY, 0.01f));\n"
+      "                    // Clotted/irregular paint root right at moon rim, tapering smoothly to a razor-sharp vanishing tip (no lollipop bulbs!)\n"
+      "                    float rootClot = kDripW[d] * (2.1f + 0.9f * sin((float)d * 2.7f)) * exp(-tAlong * 11.0f);\n"
+      "                    float rough = 1.0f + 0.18f * sin(relM.y * 110.0f + (float)d * 5.1f);\n"
+      "                    float wCur = kDripW[d] * lerp(1.0f, 0.18f, pow(tAlong, 0.85f)) * rough + rootClot;\n"
+      "                    float inY = smoothstep(startY - 0.005f, startY + 0.010f, relM.y) * smoothstep(endY + 0.004f, endY - 0.014f, relM.y);\n"
+      "                    // Subtle broken-ink texture along the lower half of the thin runs\n"
+      "                    float inkBreak = smoothstep(0.08f, 0.34f, sin(relM.y * 145.0f + (float)d * 6.3f) * 0.5f + 0.5f + (1.0f - tAlong) * 0.72f);\n"
+      "                    float tendril = smoothstep(wCur + 0.0007f, wCur * 0.20f, abs(dx)) * inY * inkBreak;\n"
+      "                    // Subtle tiny 1-2px detached droplet slowly falling from the 3 main runs\n"
+      "                    float dropM = 0.0f;\n"
+      "                    if (kDripL[d] > 0.16f) {\n"
+      "                        float dropPh = frac(tM * (kDripS[d] * 1.8f) + (float)d * 0.53f);\n"
+      "                        float dropY = endY + dropPh * dropPh * 0.11f;\n"
+      "                        float2 dd = float2((relM.x - dx0) * 1.4f, (relM.y - dropY) * 0.75f);\n"
+      "                        float dropR = 0.0019f;\n"
+      "                        dropM = smoothstep(dropR + 0.0007f, dropR * 0.2f, length(dd)) * smoothstep(0.0f, 0.12f, dropPh) * smoothstep(1.0f, 0.55f, dropPh);\n"
+      "                    }\n"
+      "                    float dAll = max(tendril, dropM);\n"
+      "                    if (dAll > bloodMask) {\n"
+      "                        bloodMask = dAll;\n"
+      "                        bloodSpec = max(bloodSpec, smoothstep(wCur * 0.5f, 0.0f, abs(dx + wCur * 0.25f)) * dAll * (1.0f - tAlong * 0.6f));\n"
+      "                    }\n"
+      "                }\n"
+      "                // Subtle fine blood spray flecks drifting below the moon + tight eclipse atmospheric halo\n"
+      "                float dMoon = length(relM);\n"
+      "                float rimAtX = sqrt(max(0.0f, mR * mR - min(relM.x * relM.x, mR * mR)));\n"
+      "                float belowRim = relM.y - rimAtX;\n"
+      "                float spZone = smoothstep(-0.01f, 0.015f, belowRim) * smoothstep(0.24f, 0.02f, belowRim) * smoothstep(mR * 1.15f, mR * 0.48f, abs(relM.x));\n"
+      "                if (spZone > 0.01f) {\n"
+      "                    // Fine crisp splatter flecks (irregular sizes, sparse scatter)\n"
+      "                    float2 spUv1 = relM * 56.0f;\n"
+      "                    float2 spId1 = floor(spUv1);\n"
+      "                    float2 spF1 = frac(spUv1) - 0.5f;\n"
+      "                    float spH1 = frac(sin(dot(spId1, float2(127.1f, 311.7f))) * 43758.5453f);\n"
+      "                    float spH2 = frac(sin(dot(spId1, float2(269.5f, 183.3f))) * 43758.5453f);\n"
+      "                    if (spH1 > 0.85f) {\n"
+      "                        float2 spOff = float2(spH2 - 0.5f, frac(spH1 * 17.3f) - 0.5f) * 0.58f;\n"
+      "                        float spR = lerp(0.05f, 0.19f, pow(frac(spH2 * 23.1f), 1.6f));\n"
+      "                        float spD = length((spF1 - spOff) * float2(1.20f, 0.85f));\n"
+      "                        float spDot = smoothstep(spR, spR * 0.25f, spD) * spZone;\n"
+      "                        bloodMask = max(bloodMask, spDot * 0.90f);\n"
+      "                    }\n"
+      "                    // Ultra-fine mist spray specks around the drips\n"
+      "                    float2 spUv2 = relM * 124.0f + float2(7.3f, 2.1f);\n"
+      "                    float2 spId2 = floor(spUv2);\n"
+      "                    float2 spF2 = frac(spUv2) - 0.5f;\n"
+      "                    float spK1 = frac(sin(dot(spId2, float2(113.5f, 271.9f))) * 43758.5453f);\n"
+      "                    float spK2 = frac(sin(dot(spId2, float2(197.3f, 349.1f))) * 43758.5453f);\n"
+      "                    if (spK1 > 0.84f) {\n"
+      "                        float2 spOff2 = float2(spK2 - 0.5f, frac(spK1 * 19.7f) - 0.5f) * 0.60f;\n"
+      "                        float spR2 = lerp(0.06f, 0.16f, frac(spK2 * 31.7f));\n"
+      "                        float spDot2 = smoothstep(spR2, spR2 * 0.22f, length(spF2 - spOff2)) * spZone;\n"
+      "                        bloodMask = max(bloodMask, spDot2 * 0.70f);\n"
+      "                    }\n"
+      "                }\n"
+      "                // Tight, realistic crimson eclipse corona around the moon\n"
+      "                float rimMist = smoothstep(mR * 1.26f, mR * 0.96f, dMoon) * 0.22f;\n"
+      "                col += float3(0.55f, 0.032f, 0.016f) * rimMist;\n"
+      "            }\n"
+      "            if (bloodMask > 0.01f) {\n"
+      "                float bm = saturate(bloodMask);\n"
+      "                // Rich gothic crimson ink/blood matching the dark-art poster reference\n"
+      "                float3 darkCore = float3(0.28f, 0.007f, 0.010f);\n"
+      "                float3 midBlood = float3(0.68f, 0.022f, 0.026f);\n"
+      "                float3 bloodCol = lerp(darkCore, midBlood, bm) + float3(0.38f, 0.06f, 0.07f) * bloodSpec * 0.35f;\n"
+      "                col = lerp(col, bloodCol, bm * 0.94f);\n"
+      "            }\n"
+      "        }\n"
+      "        if (lFlash > 0.002f) {\n"
+      "            float sx = horrorParams.z;\n"
+      "            float yN = i.uv.y;\n"
+      "            float jag = 0.028f * sin(yN * 18.0f + sx * 31.0f)\n"
+      "                      + 0.014f * sin(yN * 43.0f - sx * 17.0f)\n"
+      "                      + 0.006f * sin(yN * 97.0f + sx * 53.0f);\n"
+      "            float boltX = sx + jag + (yN - 0.2f) * ((sx > 0.5f) ? -0.08f : 0.08f);\n"
+      "            float dMain = abs(i.uv.x - boltX);\n"
+      "            float yMask = smoothstep(0.76f, 0.12f, yN);\n"
+      "            float boltCore = exp(-dMain * 260.0f) * 1.6f + exp(-dMain * 42.0f) * 0.45f;\n"
+      "            // Secondary forked branch\n"
+      "            float branchStart = 0.18f + frac(sx * 7.3f) * 0.16f;\n"
+      "            float bY = max(0.0f, yN - branchStart);\n"
+      "            float brX = boltX + bY * ((sx > 0.5f) ? 0.34f : -0.34f) + 0.012f * sin(yN * 61.0f);\n"
+      "            float dBr = abs(i.uv.x - brX);\n"
+      "            float brMask = smoothstep(branchStart, branchStart + 0.03f, yN) * smoothstep(branchStart + 0.32f, branchStart + 0.06f, yN);\n"
+      "            float brCore = (exp(-dBr * 320.0f) * 1.1f + exp(-dBr * 55.0f) * 0.25f) * brMask;\n"
+      "            float bolt = (boltCore * yMask + brCore) * lFlash;\n"
+      "            float sheet = lFlash * (0.16f + 0.50f * (1.0f - yN * 0.8f));\n"
+      "            col *= (1.0f + lFlash * 0.80f);\n"
+      "            col += float3(0.72f, 0.82f, 1.0f) * (sheet + bolt);\n"
+      "        }\n"
+      "        float gSeedM = dot(floor(i.pos.xy), float2(12.9898f, 78.233f)) + frac(tM * 24.0f) * 317.3f;\n"
+      "        float grainM = frac(sin(gSeedM) * 43758.5453f) - 0.5f;\n"
+      "        col += grainM * 0.035f;\n"
+      "    } else if (horrorParams.x > 0.5f) {\n"
+      "        float hZ = (cd < 0.9998f && cd > 0.0001f) ? LinearViewZ(cd) : 10000.0f;\n"
+      "        float tH = horrorParams.w;\n"
+      "        float distDark = lerp(1.0f, 0.42f, smoothstep(135.0f, 680.0f, hZ));\n"
+      "        float warmPool = 0.0f;\n"
+      "        int nHorL = (int)(ssrGiParams.z + 0.5f);\n"
+      "        if (nHorL > 0 && cd < 0.9995f && cd > 0.0001f) {\n"
+      "            float3 vpH = ReconstructViewPos(i.uv, cd);\n"
+      "            [unroll]\n"
+      "            for (int hl = 0; hl < 4; ++hl) {\n"
+      "                if (hl < nHorL) {\n"
+      "                    float4 sl = shadowLightsV[hl];\n"
+      "                    float3 dv = vpH - sl.xyz;\n"
+      "                    float r2 = max(sl.w * sl.w * 0.65f, 18000.0f);\n"
+      "                    float flick = 0.91f + 0.09f * sin(tH * 14.3f + (float)hl * 2.1f) * cos(tH * 8.7f);\n"
+      "                    warmPool = max(warmPool, exp(-dot(dv, dv) / r2) * flick);\n"
+      "                }\n"
+      "            }\n"
+      "        }\n"
+      "        float pGrid = saturate(horrorParams.z);\n"
+      "        warmPool *= pGrid;\n"
+      "        float charDark = (scene.a >= 1.5f) ? 0.72f : 1.0f;\n"
+      "        distDark = max(distDark * charDark, saturate(warmPool * 1.15f));\n"
+      "        bool isSkyDome = (cd >= 0.9995f || hZ > 1500.0f);\n"
+      "        col *= (!isSkyDome) ? distDark : 0.72f;\n"
+      "        // High School failing power-grid blackout: dims ONLY warm/artificial room lights,\n"
+      "        // streetlamp pools, and bright ceiling bulbs — leaving cool moonlight & dark\n"
+      "        // shadows crisp and Buffy readable (no washed-out haze or black cutout!).\n"
+      "        if (pGrid < 0.99f && !isSkyDome && scene.a < 1.5f) {\n"
+      "            float bldMask = smoothstep(1450.0f, 950.0f, hZ);\n"
+      "            float lumPre = dot(col, float3(0.299f, 0.587f, 0.114f));\n"
+      "            float warmBias = (col.r - col.b) / max(lumPre, 0.03f);\n"
+      "            float isWarmArt = smoothstep(-0.01f, 0.09f, warmBias) * smoothstep(0.05f, 0.22f, lumPre);\n"
+      "            float isBrightBulb = smoothstep(0.52f, 0.88f, lumPre) * smoothstep(-0.06f, 0.02f, warmBias);\n"
+      "            float artMask = saturate(max(isWarmArt, isBrightBulb)) * bldMask;\n"
+      "            float darkTarget = lerp(0.26f, 0.06f, isBrightBulb);\n"
+      "            col *= lerp(1.0f, lerp(darkTarget, 1.0f, pGrid), artMask);\n"
+      "        }\n"
+      "        if (warmPool > 0.01f) {\n"
+      "            float surfVis = smoothstep(0.015f, 0.22f, dot(col, float3(0.3f, 0.5f, 0.2f)));\n"
+      "            col += float3(0.11f, 0.055f, 0.014f) * warmPool * surfVis;\n"
+      "        }\n"
+      "        // Distant outdoor sheet lightning flash\n"
+      "        float lFlash = horrorParams.y;\n"
+      "        if (lFlash > 0.001f) {\n"
+      "            float skyW = (isSkyDome) ? 1.0f : smoothstep(180.0f, 850.0f, hZ) * (1.0f - i.uv.y * 0.65f);\n"
+      "            col += float3(0.55f, 0.70f, 1.0f) * lFlash * (0.22f + 0.85f * skyW);\n"
+      "            col *= (1.0f + lFlash * 0.65f);\n"
+      "        }\n"
+      "        // Gothic bleach-bypass film grade (desaturated slate moonlight, vivid warm firelight & crimson)\n"
+      "        float lumaH = dot(col, float3(0.299f, 0.587f, 0.114f));\n"
+      "        float warmRed = saturate((col.r - max(col.g, col.b) * 0.72f) * 2.6f);\n"
+      "        float3 coldMono = float3(lumaH, lumaH, lumaH) * float3(0.90f, 0.96f, 1.09f);\n"
+      "        col = lerp(coldMono, col, lerp(0.56f, 1.08f, warmRed));\n"
+      "        col = saturate(col);\n"
+      "        col = lerp(col, col * col * (3.0f - 2.0f * col), 0.36f);\n"
+      "        // Shadow-weighted 35mm analog film grain\n"
+      "        float gSeed = dot(floor(i.pos.xy), float2(12.9898f, 78.233f)) + frac(tH * 24.0f) * 317.3f;\n"
+      "        float grain = frac(sin(gSeed) * 43758.5453f) - 0.5f;\n"
+      "        float shadowW = lerp(1.0f, 0.25f, smoothstep(0.05f, 0.55f, lumaH));\n"
+      "        col += grain * 0.055f * shadowW;\n"
+      "        // Moody dark edge vignette\n"
+      "        float2 vUv = (i.uv - 0.5f) * float2(1.15f, 1.25f);\n"
+      "        float vig = saturate(1.0f - dot(vUv, vUv) * 1.15f);\n"
+      "        col *= (0.42f + 0.58f * vig);\n"
+      "    }\n"
       "    return float4(saturate(col), scene.a);\n"
       "}\n"
       "// High-Quality FXAA 3.11 + AMD FidelityFX CAS (Contrast Adaptive "
@@ -2254,11 +2502,15 @@ static std::atomic<bool> g_missionFogEnabled{true};
 static std::atomic<bool> g_missionFogMapActive{false};
 static std::atomic<bool> g_worldDetailEnabled{true};
 static std::atomic<bool> g_rainFxEnabled{true};
+static std::atomic<bool> g_horrorModeEnabled{false};
+static std::atomic<bool> g_horrorFlickerMapActive{false};
 static std::atomic<bool> g_rainOutdoorMapActive{false};
 static bool g_frameCamUnderRoof = false;
 static float g_rainOutdoorSmooth = 1.0f;
+static float g_horrorPowerGrid = 1.0f;
 static bool g_inBuffyMenuRender = false;
 static bool g_inBuffyMenuFrame = false;
+static bool g_inMainMenuFrame = false;
 struct LiveVolLight {
   float wx, wy, wz, radius;
 };
@@ -2342,6 +2594,9 @@ void SetMissionFogEnabled(bool enabled) {
 void SetRainFxEnabled(bool enabled) {
   g_rainFxEnabled.store(enabled, std::memory_order_relaxed);
 }
+void SetHorrorModeEnabled(bool enabled) {
+  g_horrorModeEnabled.store(enabled, std::memory_order_relaxed);
+}
 void SetMissionFogMapActive(bool active) {
   g_missionFogMapActive.store(active, std::memory_order_relaxed);
 }
@@ -2350,10 +2605,19 @@ void SetRainOutdoorMapActive(bool active) {
   if (!active)
     g_rainOutdoorSmooth = 0.0f;
 }
+void SetHorrorFlickerMapActive(bool active) {
+  g_horrorFlickerMapActive.store(active, std::memory_order_relaxed);
+  if (!active)
+    g_horrorPowerGrid = 1.0f;
+}
 void SetBuffyMenuRender(bool active) {
   g_inBuffyMenuRender = active;
   if (active)
     g_inBuffyMenuFrame = true;
+}
+void SetMainMenuFrame(bool active) {
+  if (active)
+    g_inMainMenuFrame = true;
 }
 
 static inline bool IsMissionFogActive() {
@@ -2370,6 +2634,7 @@ static inline bool UsePostPipeline() {
           g_ssrEnabled.load(std::memory_order_relaxed) ||
           g_ssgiEnabled.load(std::memory_order_relaxed) ||
           g_rainFxEnabled.load(std::memory_order_relaxed) ||
+          g_horrorModeEnabled.load(std::memory_order_relaxed) ||
           IsMissionFogActive()) &&
          g_sceneRtv && g_sceneSrv && g_vsPost && g_psComposite && g_cbPost;
 }
@@ -2397,6 +2662,11 @@ static void ResolvePostProcess() {
   bool needBloomTex = (doBloom || doGodRays || doSsr || doSsgi) &&
                       g_bloomARtv && g_bloomASrv && g_bloomBRtv &&
                       g_bloomBSrv && g_psBloomExtract && g_psBloomBlur;
+  bool doHorror =
+      g_horrorModeEnabled.load(std::memory_order_relaxed) &&
+      g_depthSrv != nullptr && g_hasMain3DCam && !g_inBuffyMenuFrame;
+  bool doMenuHorror =
+      g_horrorModeEnabled.load(std::memory_order_relaxed) && g_inBuffyMenuFrame;
   bool doRain =
       g_rainFxEnabled.load(std::memory_order_relaxed) &&
       g_rainOutdoorMapActive.load(std::memory_order_relaxed) &&
@@ -2408,6 +2678,140 @@ static void ResolvePostProcess() {
       g_rainOutdoorSmooth = std::max(0.0f, g_rainOutdoorSmooth - 0.10f);
   } else {
     g_rainOutdoorSmooth = 0.0f;
+  }
+  xaudio2_bridge::SetStormRainAudio(doRain ? g_rainOutdoorSmooth : 0.0f);
+  float menuLightning = 0.0f;
+  float menuStrikeX = 0.42f;
+  if (doMenuHorror) {
+    static double s_mNextSec = -1.0;
+    static double s_mStartSec = -10.0;
+    static float s_mStrikeX = 0.42f;
+    static uint32_t s_mRng = 0xB0FF7133u;
+    double nowSec = static_cast<double>(GetTickCount64()) * 0.001;
+    if (s_mNextSec < 0.0) {
+      s_mStartSec = nowSec - 10.0;
+      s_mNextSec = nowSec + 2.5; // first strike ~2.5s after opening Horror menu!
+    }
+    if (nowSec >= s_mNextSec) {
+      s_mStartSec = nowSec;
+      s_mRng = s_mRng * 1664525u + 1013904223u;
+      s_mStrikeX = 0.14f + static_cast<float>((s_mRng >> 8) & 0xFFu) * (0.72f / 255.0f);
+      s_mRng = s_mRng * 1664525u + 1013904223u;
+      double interval = 5.5 + static_cast<double>((s_mRng >> 8) & 0xFFu) * (5.5 / 255.0);
+      s_mNextSec = nowSec + interval;
+      xaudio2_bridge::PlayThunderClap((s_mStrikeX - 0.5f) * 1.4f, 0.78f);
+    }
+    // Occasional distant wolf howl under the Horror Mode full moon!
+    static double s_mWolfNext = -1.0;
+    if (s_mWolfNext < 0.0) s_mWolfNext = nowSec + 8.0;
+    if (nowSec >= s_mWolfNext) {
+      s_mRng = s_mRng * 1664525u + 1013904223u;
+      float wPan = (static_cast<float>((s_mRng >> 8) & 0xFFu) / 127.5f) - 1.0f;
+      xaudio2_bridge::PlayWolfHowl(wPan * 0.65f, 0.30f);
+      s_mWolfNext = nowSec + 22.0 + static_cast<double>(s_mRng & 0xFFu) * (16.0 / 255.0);
+    }
+    menuStrikeX = s_mStrikeX;
+    double dt = nowSec - s_mStartSec;
+    if (dt >= 0.0 && dt < 0.55) {
+      float f1 = (dt < 0.09) ? static_cast<float>(1.0 - dt / 0.09) : 0.0f;
+      float f2 = (dt >= 0.14 && dt < 0.55)
+                     ? static_cast<float>(std::exp(-(dt - 0.14) * 7.0)) * 0.85f
+                     : 0.0f;
+      menuLightning = std::max(f1, f2);
+    }
+  }
+  // Distant outdoor sheet-lightning generator for Horror Mode (dramatic double-flicker strikes every 10-18s)
+  float horrorLightning = 0.0f;
+  if (doHorror && g_rainOutdoorMapActive.load(std::memory_order_relaxed) &&
+      !g_frameCamUnderRoof) {
+    static double s_nextStrikeSec = -1.0;
+    static double s_strikeStartSec = -10.0;
+    static uint32_t s_rng = 0x5A17E9B3u;
+    double nowSec = static_cast<double>(GetTickCount64()) * 0.001;
+    if (s_nextStrikeSec < 0.0) {
+      s_strikeStartSec = nowSec - 10.0;
+      s_nextStrikeSec = nowSec + 6.0; // first strike ~6s after entering outdoor storm
+    }
+    if (nowSec >= s_nextStrikeSec) {
+      s_strikeStartSec = nowSec;
+      s_rng = s_rng * 1664525u + 1013904223u;
+      float pan = (static_cast<float>((s_rng >> 8) & 0xFFu) / 127.5f) - 1.0f;
+      double interval = 10.0 + static_cast<double>(s_rng & 0xFFu) * (8.0 / 255.0);
+      s_nextStrikeSec = nowSec + interval;
+      xaudio2_bridge::PlayThunderClap(pan * 0.7f, 0.85f);
+    }
+    // Occasional distant wolf howl outdoors in Horror Mode!
+    static double s_gWolfNext = -1.0;
+    if (s_gWolfNext < 0.0) s_gWolfNext = nowSec + 14.0;
+    if (nowSec >= s_gWolfNext) {
+      s_rng = s_rng * 1664525u + 1013904223u;
+      float wPan = (static_cast<float>((s_rng >> 8) & 0xFFu) / 127.5f) - 1.0f;
+      xaudio2_bridge::PlayWolfHowl(wPan * 0.8f, 0.34f);
+      s_gWolfNext = nowSec + 26.0 + static_cast<double>(s_rng & 0xFFu) * (20.0 / 255.0);
+    }
+    double dt = nowSec - s_strikeStartSec;
+    if (dt >= 0.0 && dt < 0.60) {
+      // Realistic double-flicker sheet lightning envelope
+      float f1 = (dt < 0.10) ? static_cast<float>(1.0 - dt / 0.10) : 0.0f;
+      float f2 = (dt >= 0.15 && dt < 0.60)
+                     ? static_cast<float>(std::exp(-(dt - 0.15) * 6.5)) * 0.85f
+                     : 0.0f;
+      horrorLightning = std::max(f1, f2);
+    }
+  }
+  // High School failing power-grid blackout cycle (Horror Mode only):
+  // Lights stay ON (~5-8s), sputter briefly (~1s), stay OFF in deep darkness (~4.5-8.5s),
+  // then buzz back ON (~0.6s) — slow, dread-inducing power outages, not rapid strobing!
+  if (doHorror && g_horrorFlickerMapActive.load(std::memory_order_relaxed)) {
+    static int s_pState = 0; // 0=ON, 1=DYING_SPUTTER, 2=BLACKOUT_OFF, 3=RECOVER_BUZZ
+    static double s_stateEndSec = -1.0;
+    static double s_stateStartSec = 0.0;
+    static uint32_t s_pRng = 0x9E3779B9u;
+    double nowSec = static_cast<double>(GetTickCount64()) * 0.001;
+    auto nextRand01 = [&]() -> double {
+      s_pRng = s_pRng * 1664525u + 1013904223u;
+      return static_cast<double>((s_pRng >> 8) & 0xFFFFu) / 65535.0;
+    };
+    if (s_stateEndSec < 0.0) {
+      s_pState = 0;
+      s_stateStartSec = nowSec;
+      s_stateEndSec = nowSec + 4.0; // first outage starts ~4s after entering school
+    }
+    if (nowSec >= s_stateEndSec) {
+      s_pState = (s_pState + 1) & 3;
+      s_stateStartSec = nowSec;
+      if (s_pState == 0)
+        s_stateEndSec = nowSec + 5.0 + nextRand01() * 3.5; // ON: 5.0 - 8.5s
+      else if (s_pState == 1)
+        s_stateEndSec = nowSec + 0.85 + nextRand01() * 0.45; // Sputter: ~1.0s
+      else if (s_pState == 2)
+        s_stateEndSec = nowSec + 4.5 + nextRand01() * 4.0; // STAY OFF: 4.5 - 8.5s
+      else
+        s_stateEndSec = nowSec + 0.55 + nextRand01() * 0.30; // Buzz back ON: ~0.7s
+    }
+    double dur = std::max(0.01, s_stateEndSec - s_stateStartSec);
+    double u = std::max(0.0, std::min(1.0, (nowSec - s_stateStartSec) / dur));
+    if (s_pState == 0) {
+      g_horrorPowerGrid = 1.0f;
+    } else if (s_pState == 1) {
+      // Dying ballast sputter (two slow dips before cutting out)
+      if (u < 0.22) g_horrorPowerGrid = 0.22f;
+      else if (u < 0.48) g_horrorPowerGrid = 0.82f;
+      else if (u < 0.72) g_horrorPowerGrid = 0.14f;
+      else if (u < 0.86) g_horrorPowerGrid = 0.48f;
+      else g_horrorPowerGrid = 0.05f;
+    } else if (s_pState == 2) {
+      // Extended blackout — stays dark! (one tiny distant filament twitch mid-blackout)
+      g_horrorPowerGrid = (u > 0.52 && u < 0.55) ? 0.18f : 0.02f;
+    } else {
+      // Hesitant power restore buzz
+      if (u < 0.25) g_horrorPowerGrid = 0.45f;
+      else if (u < 0.48) g_horrorPowerGrid = 0.12f;
+      else if (u < 0.75) g_horrorPowerGrid = 0.78f;
+      else g_horrorPowerGrid = 1.0f;
+    }
+  } else {
+    g_horrorPowerGrid = 1.0f;
   }
   bool doMissionFog = IsMissionFogActive() && g_depthSrv != nullptr;
 
@@ -2496,7 +2900,7 @@ static void ResolvePostProcess() {
       // to view space
       int outL = 0;
       std::memset(cb->shadowLightsV, 0, sizeof(cb->shadowLightsV));
-      if ((doContactShadows || doSsr || doRain) && !g_frameVolLights.empty()) {
+      if ((doContactShadows || doSsr || doRain || doHorror) && !g_frameVolLights.empty()) {
         struct RankedLight {
           float vx, vy, vz, rad, distSq;
         };
@@ -2525,6 +2929,11 @@ static void ResolvePostProcess() {
       }
       cb->ssrGiParams[2] = static_cast<float>(outL);
       cb->ssrGiParams[3] = (doRain && g_rainOutdoorSmooth > 0.01f) ? g_rainOutdoorSmooth : 0.0f;
+      cb->horrorParams[0] =
+          doHorror ? 1.0f : (doMenuHorror ? (g_inMainMenuFrame ? 3.0f : 2.0f) : 0.0f);
+      cb->horrorParams[1] = doMenuHorror ? menuLightning : horrorLightning;
+      cb->horrorParams[2] = doMenuHorror ? menuStrikeX : g_horrorPowerGrid;
+      cb->horrorParams[3] = cb->fogVolParams[1];
       g_ctx->Unmap(g_cbPost, 0);
     }
   };
@@ -2859,6 +3268,7 @@ void Present(bool vsync) {
     g_boundToSceneRt = false;
     g_inBuffyMenuFrame = false;
     g_inBuffyMenuRender = false;
+    g_inMainMenuFrame = false;
     g_frameCamUnderRoof = false;
     g_frameVolLights.clear();
     ResetPipelineCache();
@@ -4101,6 +4511,10 @@ static void SubmitDraw(D3D11_PRIMITIVE_TOPOLOGY topo, bool isRhw, bool indexed,
     if (!isVolPass && (isCharNonBumpOp25 || isOpaqueLitProp ||
                        (!isRhw && g_customVsHandle != 0u))) {
       charAmbient = g_charAmbientVal.load(std::memory_order_relaxed);
+      if (g_horrorModeEnabled.load(std::memory_order_relaxed) &&
+          !g_inBuffyMenuFrame) {
+        charAmbient *= 0.35f; // Horror Mode: blend characters into brooding shadows
+      }
     }
     if (!isRhw && !isVolPass && !isWaterSurface && zWriteEn != 0u &&
         g_charRimSpecEnabled.load(std::memory_order_relaxed)) {
@@ -4125,12 +4539,21 @@ static void SubmitDraw(D3D11_PRIMITIVE_TOPOLOGY topo, bool isRhw, bool indexed,
   }
 
   bool isVolPassFinal = (!isRhw && (g_boundTexVol[0] || g_boundTexVol[1]));
+  // During High School Horror Mode blackouts, physically shut off the engine's
+  // 3D additive room/ceiling volume lights!
+  if (isVolPassFinal && !g_inBuffyMenuFrame &&
+      g_horrorModeEnabled.load(std::memory_order_relaxed) &&
+      g_horrorFlickerMapActive.load(std::memory_order_relaxed) &&
+      g_horrorPowerGrid < 0.12f) {
+    return;
+  }
   bool isAdditive = (alphaBlendEn != 0u && destBlend == 1u);
   // Capture 3D additive candle/lantern/torch flame billboards (both single-quad
   // and batched quad-list particle draws) as live shadow-casting light sources!
   if (!isRhw && isAdditive && !isVolPassFinal && !g_inBuffyMenuFrame &&
       (g_contactShadowsEnabled.load(std::memory_order_relaxed) ||
-       g_ssrEnabled.load(std::memory_order_relaxed)) &&
+       g_ssrEnabled.load(std::memory_order_relaxed) ||
+       g_horrorModeEnabled.load(std::memory_order_relaxed)) &&
       g_frameVolLights.size() < 24u && g_vertScratch.size() >= 3u) {
     auto addFlameCluster = [&](size_t startV, size_t endV) {
       if (g_frameVolLights.size() >= 24u || endV <= startV)
@@ -4303,6 +4726,12 @@ static void SubmitDraw(D3D11_PRIMITIVE_TOPOLOGY topo, bool isRhw, bool indexed,
         g_hdrBloomEnabled.load(std::memory_order_relaxed))
       tciFlags |= 16u; // Enable enhanced emissive switch/niche glow only when
                        // enhancements are ON
+    if (g_horrorModeEnabled.load(std::memory_order_relaxed) &&
+        g_inBuffyMenuFrame) {
+      tciFlags |= 64u; // Horror Mode: turn entire purple menu (incl. purple-lit menu Buffy) into gothic blacks/greys
+      if (g_inMainMenuFrame && !isCharNonBumpOp25)
+        tciFlags |= 128u; // Blood pooling along the lower rim of the Main Menu moon (never on Buffy!)
+    }
     cb->alphaParams[3] = static_cast<float>(tciFlags);
     bool useTess = wantCharTess && !isRhw && !isVolPassFinal &&
                    !isWaterSurface &&
@@ -4320,6 +4749,10 @@ static void SubmitDraw(D3D11_PRIMITIVE_TOPOLOGY topo, bool isRhw, bool indexed,
     cb->charDetailParams[2] = useCharDetail ? 1.0f : 0.0f; // Micro-bump detail
     cb->charDetailParams[3] =
         useCharDetail ? 1.0f : 0.0f; // Subsurface skin wrap
+    cb->rtSize[0] = static_cast<float>(g_width);
+    cb->rtSize[1] = static_cast<float>(g_height);
+    cb->rtSize[2] = 0.0f;
+    cb->rtSize[3] = 0.0f;
     g_ctx->Unmap(g_cb, 0);
   }
 

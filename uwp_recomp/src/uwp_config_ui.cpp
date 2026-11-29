@@ -70,6 +70,7 @@ static void SyncBridgeSettings() {
     d3d11_bridge::SetSsgiEnabled(g_cfg.ssgi);
     d3d11_bridge::SetMissionFogEnabled(g_cfg.missionFog);
     d3d11_bridge::SetRainFxEnabled(g_cfg.rainFx);
+    d3d11_bridge::SetHorrorModeEnabled(g_cfg.horrorMode);
     d3d11_bridge::SetVsyncEnabled(g_cfg.vsync);
 }
 
@@ -115,6 +116,7 @@ void Load(const char *configPath) {
             else if (std::sscanf(line, "SSGI=%u", &v) == 1) g_cfg.ssgi = (v != 0);
             else if (std::sscanf(line, "MissionFog=%u", &v) == 1) g_cfg.missionFog = (v != 0);
             else if (std::sscanf(line, "RainFX=%u", &v) == 1) g_cfg.rainFx = (v != 0);
+            else if (std::sscanf(line, "HorrorMode=%u", &v) == 1) g_cfg.horrorMode = (v != 0);
             else if (std::sscanf(line, "VSync=%u", &v) == 1) g_cfg.vsync = (v != 0);
             else if (std::sscanf(line, "ShowFPS=%u", &v) == 1) g_cfg.showFps = (v != 0);
         }
@@ -131,7 +133,7 @@ void Save() {
         std::fprintf(f,
             "Width=%u\nHeight=%u\nFullscreen=%u\nWidescreen=%u\n"
             "EnhancedLighting=%u\nAmbientLevel=%d\nSSAO=%u\nHDRBloom=%u\nCharRimSpec=%u\nCharMeshDetail=%u\nWorldDetail=%u\nGodRays=%u\nAntiAliasCas=%u\nContactShadows=%u\nSSR=%u\nSSGI=%u\n"
-            "MissionFog=%u\nRainFX=%u\nVSync=%u\nShowFPS=%u\n",
+            "MissionFog=%u\nRainFX=%u\nHorrorMode=%u\nVSync=%u\nShowFPS=%u\n",
             g_cfg.width, g_cfg.height, g_cfg.fullscreen ? 1u : 0u,
             g_cfg.widescreenHorPlus ? 1u : 0u, g_cfg.enhancedLighting ? 1u : 0u,
             g_cfg.ambientLevel, g_cfg.ssao ? 1u : 0u, g_cfg.hdrBloom ? 1u : 0u,
@@ -140,6 +142,7 @@ void Save() {
             g_cfg.aaCas ? 1u : 0u, g_cfg.contactShadows ? 1u : 0u,
             g_cfg.ssr ? 1u : 0u, g_cfg.ssgi ? 1u : 0u,
             g_cfg.missionFog ? 1u : 0u, g_cfg.rainFx ? 1u : 0u,
+            g_cfg.horrorMode ? 1u : 0u,
             g_cfg.vsync ? 1u : 0u, g_cfg.showFps ? 1u : 0u);
         std::fclose(f);
     }
@@ -177,6 +180,13 @@ int ConsumeNativeSfxEvent() {
   g_pendingSfx = 0;
   return e;
 }
+bool ToggleHorrorMode() {
+  g_cfg.horrorMode = !g_cfg.horrorMode;
+  SyncBridgeSettings();
+  Save();
+  return g_cfg.horrorMode;
+}
+bool IsHorrorModeEnabled() { return g_cfg.horrorMode; }
 
 void GetItemText(int idx, char* outLabel, int labelCap, char* outValue, int valueCap) {
     const char* ambNames[3] = { "Low", "Balanced", "Bright" };
@@ -395,6 +405,7 @@ bool UpdateInput(uint16_t xb, int16_t ly, bool keyF1, bool keyUp, bool keyDown,
 }
 
 void RenderOverlay(float fps, uint32_t drawCalls) {
+  const bool hor = g_cfg.horrorMode;
   // Optional compact FPS / resolution HUD badge in top-right corner (640x480
   // virtual coords)
   if (g_cfg.showFps && !g_open) {
@@ -404,31 +415,31 @@ void RenderOverlay(float fps, uint32_t drawCalls) {
                   drawCalls);
     float bw = static_cast<float>(std::strlen(badge)) * 5.2f + 12.0f;
     float bx = 632.0f - bw;
-    d3d11_bridge::DrawOverlayRect(bx, 8.0f, bw, 16.0f, 0xB812081Cu);
-    d3d11_bridge::DrawOverlayRect(bx, 8.0f, bw, 1.5f, 0xFF9C27B0u);
-    d3d11_bridge::DrawOverlayText(bx + 6.0f, 12.5f, 0.85f, 0xFFF3E5F5u, badge);
+    d3d11_bridge::DrawOverlayRect(bx, 8.0f, bw, 16.0f, hor ? 0xCC0A0A0Cu : 0xB812081Cu);
+    d3d11_bridge::DrawOverlayRect(bx, 8.0f, bw, 1.5f, hor ? 0xFF66666Cu : 0xFF9C27B0u);
+    d3d11_bridge::DrawOverlayText(bx + 6.0f, 12.5f, 0.85f, hor ? 0xFFD8D8DCu : 0xFFF3E5F5u, badge);
   }
 
   if (!g_open)
     return;
 
   // Dim backdrop
-  d3d11_bridge::DrawOverlayRect(0.0f, 0.0f, 640.0f, 480.0f, 0x8806030Au);
+  d3d11_bridge::DrawOverlayRect(0.0f, 0.0f, 640.0f, 480.0f, hor ? 0xA0030305u : 0x8806030Au);
 
   // Main gothic config panel (centered in 640x480 virtual canvas)
   const float px = 110.0f, py = 28.0f, pw = 420.0f, ph = 424.0f;
   d3d11_bridge::DrawOverlayRect(px - 2.0f, py - 2.0f, pw + 4.0f, ph + 4.0f,
-                                0xFF8E24AAu); // Violet outer border
+                                hor ? 0xFF424248u : 0xFF8E24AAu); // Outer border
   d3d11_bridge::DrawOverlayRect(px, py, pw, ph,
-                                0xEA12081Cu); // Deep gothic midnight bg
-  d3d11_bridge::DrawOverlayRect(px, py, pw, 38.0f, 0xFF3A0F4Au); // Header bar
+                                hor ? 0xF00B0B0Eu : 0xEA12081Cu); // Panel bg
+  d3d11_bridge::DrawOverlayRect(px, py, pw, 38.0f, hor ? 0xFF18181Cu : 0xFF3A0F4Au); // Header bar
   d3d11_bridge::DrawOverlayRect(px, py + 38.0f, pw, 2.0f,
-                                0xFFD81B60u); // Crimson accent rule
+                                hor ? 0xFF8E1B24u : 0xFFD81B60u); // Accent rule
 
   d3d11_bridge::DrawOverlayText(px + 16.0f, py + 10.0f, 1.35f, 0xFFFFFFFFu,
                                 "BUFFY RECOMP - UWP / XBOX CONFIG");
   d3d11_bridge::DrawOverlayText(
-      px + 16.0f, py + 26.0f, 0.80f, 0xFFCE93D8u,
+      px + 16.0f, py + 26.0f, 0.80f, hor ? 0xFFA0A0A8u : 0xFFCE93D8u,
       "Direct3D 11 x64 Runtime  |  Xbox Dev Mode & PC");
 
   const char *ambNames[3] = {"LOW (0.25)", "BALANCED (0.48)", "BRIGHT (0.65)"};
@@ -503,13 +514,13 @@ void RenderOverlay(float fps, uint32_t drawCalls) {
     for (int i = 0; i < kNumMenuItems; ++i) {
         bool sel = (i == g_sel);
         if (sel) {
-            d3d11_bridge::DrawOverlayRect(px + 10.0f, rowY - 2.0f, pw - 20.0f, rowH - 2.0f, 0xCC5E1770u);
-            d3d11_bridge::DrawOverlayRect(px + 10.0f, rowY - 2.0f, 4.0f, rowH - 2.0f, 0xFFFF4081u);
+            d3d11_bridge::DrawOverlayRect(px + 10.0f, rowY - 2.0f, pw - 20.0f, rowH - 2.0f, hor ? 0xCC28282Eu : 0xCC5E1770u);
+            d3d11_bridge::DrawOverlayRect(px + 10.0f, rowY - 2.0f, 4.0f, rowH - 2.0f, hor ? 0xFFB71C1Cu : 0xFFFF4081u);
         } else if ((i & 1) == 0) {
-            d3d11_bridge::DrawOverlayRect(px + 10.0f, rowY - 2.0f, pw - 20.0f, rowH - 2.0f, 0x33241033u);
+            d3d11_bridge::DrawOverlayRect(px + 10.0f, rowY - 2.0f, pw - 20.0f, rowH - 2.0f, hor ? 0x3318181Cu : 0x33241033u);
         }
-        uint32_t lblCol = sel ? 0xFFFFFFFFu : 0xFFD1C4E9u;
-        uint32_t valCol = sel ? 0xFFFFD54Fu : 0xFFB39DDBu;
+        uint32_t lblCol = sel ? 0xFFFFFFFFu : (hor ? 0xFFBDBDC4u : 0xFFD1C4E9u);
+        uint32_t valCol = sel ? (hor ? 0xFFE5E5EAu : 0xFFFFD54Fu) : (hor ? 0xFF888890u : 0xFFB39DDBu);
         d3d11_bridge::DrawOverlayText(px + 22.0f, rowY + 6.5f, 1.0f, lblCol, labels[i]);
         d3d11_bridge::DrawOverlayText(px + 235.0f, rowY + 6.5f, 1.0f, valCol, values[i]);
         rowY += rowH;
