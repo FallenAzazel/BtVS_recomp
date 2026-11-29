@@ -27,6 +27,13 @@ namespace xaudio2_bridge {
 static IXAudio2 *g_xa2 = nullptr;
 static IXAudio2MasteringVoice *g_master = nullptr;
 static std::mutex g_xaMtx;
+static IXAudio2SourceVoice *g_rainVoice = nullptr;
+static IXAudio2SourceVoice *g_thunderVoice = nullptr;
+static IXAudio2SourceVoice *g_wolfVoice = nullptr;
+static std::vector<int16_t> g_rainPcm;
+static std::vector<std::vector<int16_t>> g_thunderPcm;
+static std::vector<int16_t> g_wolfPcm;
+static float g_lastRainVol = -1.0f;
 
 struct XaVoice {
   IXAudio2SourceVoice *voice = nullptr;
@@ -321,6 +328,25 @@ void Shutdown() {
     }
   }
   g_wmaDecoders.clear();
+  if (g_rainVoice) {
+    g_rainVoice->Stop(0);
+    g_rainVoice->FlushSourceBuffers();
+    g_rainVoice->DestroyVoice();
+    g_rainVoice = nullptr;
+  }
+  if (g_thunderVoice) {
+    g_thunderVoice->Stop(0);
+    g_thunderVoice->FlushSourceBuffers();
+    g_thunderVoice->DestroyVoice();
+    g_thunderVoice = nullptr;
+  }
+  if (g_wolfVoice) {
+    g_wolfVoice->Stop(0);
+    g_wolfVoice->FlushSourceBuffers();
+    g_wolfVoice->DestroyVoice();
+    g_wolfVoice = nullptr;
+  }
+  g_lastRainVol = -1.0f;
   if (g_master) {
     g_master->DestroyVoice();
     g_master = nullptr;
@@ -335,6 +361,25 @@ bool IsReady() { return g_xa2 != nullptr && g_master != nullptr; }
 
 void SetMasterVolume(float volume01) {
   std::lock_guard<std::mutex> lk(g_xaMtx);
+  if (g_rainVoice) {
+    g_rainVoice->Stop(0);
+    g_rainVoice->FlushSourceBuffers();
+    g_rainVoice->DestroyVoice();
+    g_rainVoice = nullptr;
+  }
+  if (g_thunderVoice) {
+    g_thunderVoice->Stop(0);
+    g_thunderVoice->FlushSourceBuffers();
+    g_thunderVoice->DestroyVoice();
+    g_thunderVoice = nullptr;
+  }
+  if (g_wolfVoice) {
+    g_wolfVoice->Stop(0);
+    g_wolfVoice->FlushSourceBuffers();
+    g_wolfVoice->DestroyVoice();
+    g_wolfVoice = nullptr;
+  }
+  g_lastRainVol = -1.0f;
   if (g_master) {
     g_master->SetVolume(std::max(0.0f, std::min(1.0f, volume01)));
   }
@@ -853,6 +898,317 @@ uint32_t GetStreamQueuedCount(uint32_t handle) {
   XAUDIO2_VOICE_STATE st{};
   it->second.voice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
   return st.BuffersQueued;
+}
+
+static bool LoadWavPcm16Stereo48k(const char *path, std::vector<int16_t> &outPcm) {
+  FILE *f = std::fopen(path, "rb");
+  if (!f)
+    return false;
+  uint8_t hdr[12]{};
+  if (std::fread(hdr, 1, 12, f) != 12 || std::memcmp(hdr, "RIFF", 4) != 0 ||
+      std::memcmp(hdr + 8, "WAVE", 4) != 0) {
+    std::fclose(f);
+    return false;
+  }
+  uint16_t fmtTag = 0, ch = 0, bps = 0;
+  uint32_t sr = 0;
+  std::vector<uint8_t> raw;
+  while (true) {
+    uint8_t chdr[8]{};
+    if (std::fread(chdr, 1, 8, f) != 8)
+      break;
+    uint32_t sz = chdr[4] | (chdr[5] << 8) | (chdr[6] << 16) | (chdr[7] << 24);
+    if (std::memcmp(chdr, "fmt ", 4) == 0 && sz >= 16) {
+      uint8_t fb[16]{};
+      std::fread(fb, 1, 16, f);
+      fmtTag = static_cast<uint16_t>(fb[0] | (fb[1] << 8));
+      ch = static_cast<uint16_t>(fb[2] | (fb[3] << 8));
+      sr = fb[4] | (fb[5] << 8) | (fb[6] << 16) | (fb[7] << 24);
+      bps = static_cast<uint16_t>(fb[14] | (fb[15] << 8));
+      if (sz > 16)
+        std::fseek(f, static_cast<long>(sz - 16), SEEK_CUR);
+    } else if (std::memcmp(chdr, "data", 4) == 0 && sz > 0 && sz < 32u * 1024u * 1024u) {
+      raw.resize(sz);
+      std::fread(raw.data(), 1, sz, f);
+    } else {
+      std::fseek(f, static_cast<long>(sz + (sz & 1u)), SEEK_CUR);
+    }
+  }
+  std::fclose(f);
+  if (fmtTag != 1 || bps != 16 || (ch != 1 && ch != 2) || sr < 8000 || raw.empty())
+    return false;
+  const int16_t *src = reinterpret_cast<const int16_t *>(raw.data());
+  size_t srcFrames = raw.size() / (2u * ch);
+  size_t dstFrames = static_cast<size_t>((static_cast<uint64_t>(srcFrames) * 48000ull) / sr);
+  if (dstFrames == 0)
+    return false;
+  outPcm.resize(dstFrames * 2u);
+  double step = static_cast<double>(srcFrames) / static_cast<double>(dstFrames);
+  for (size_t i = 0; i < dstFrames; ++i) {
+    size_t si = std::min(srcFrames - 1u, static_cast<size_t>(i * step));
+    outPcm[i * 2u + 0u] = src[si * ch];
+    outPcm[i * 2u + 1u] = (ch == 2) ? src[si * ch + 1u] : src[si * ch];
+  }
+  std::printf("[UWP-XAudio2] Loaded custom storm audio '%s' (%zu frames)\n", path, dstFrames);
+  return true;
+}
+
+static void EnsureStormBuffersSynthesized() {
+  static bool s_initDone = false;
+  if (s_initDone)
+    return;
+  s_initDone = true;
+  const uint32_t sr = 48000u;
+  // Optional real WAV overrides (drop any 16-bit PCM WAV into uwp_recomp\audio\)
+  LoadWavPcm16Stereo48k("uwp_recomp\\audio\\rain.wav", g_rainPcm);
+  const char *kThunderPaths[7] = {
+      "uwp_recomp\\audio\\thunder1.wav",
+      "uwp_recomp\\audio\\thunder2.wav",
+      "uwp_recomp\\audio\\thunder3.wav",
+      "uwp_recomp\\audio\\thunder4.wav",
+      "uwp_recomp\\audio\\thunder5.wav",
+      "uwp_recomp\\audio\\thunder6.wav",
+      "uwp_recomp\\audio\\thunder.wav",
+  };
+  for (const char *tp : kThunderPaths) {
+    std::vector<int16_t> tmp;
+    if (LoadWavPcm16Stereo48k(tp, tmp))
+      g_thunderPcm.push_back(std::move(tmp));
+  }
+  LoadWavPcm16Stereo48k("uwp_recomp\\audio\\wolf.wav", g_wolfPcm);
+  // 1. Synthesize 6-second seamlessly crossfaded stereo ambient rain bed (if no rain.wav)
+  if (g_rainPcm.empty()) {
+    const uint32_t nFrames = sr * 6u;
+    const uint32_t xfade = sr / 2u;
+    std::vector<float> tmpL(nFrames + xfade), tmpR(nFrames + xfade);
+    uint32_t rngL = 0x12345678u, rngR = 0x9ABCDEF1u;
+    auto nextF = [](uint32_t &s) -> float {
+      s = s * 1664525u + 1013904223u;
+      return static_cast<float>(static_cast<int32_t>(s) >> 8) * (1.0f / 8388608.0f);
+    };
+    float lpL = 0.0f, lpR = 0.0f, hpL = 0.0f, hpR = 0.0f;
+    float pL0 = 0.0f, pL1 = 0.0f, pR0 = 0.0f, pR1 = 0.0f;
+    for (uint32_t i = 0; i < nFrames + xfade; ++i) {
+      float wL = nextF(rngL);
+      float wR = nextF(rngR);
+      // Warm pink-ish rain bed (band-shaped noise)
+      pL0 = 0.96f * pL0 + 0.04f * wL;
+      pL1 = 0.72f * pL1 + 0.28f * wL;
+      pR0 = 0.96f * pR0 + 0.04f * wR;
+      pR1 = 0.72f * pR1 + 0.28f * wR;
+      float sL = (pL1 - pL0 * 0.65f) * 0.42f + pL0 * 0.25f;
+      float sR = (pR1 - pR0 * 0.65f) * 0.42f + pR0 * 0.25f;
+      // Soft raindrop patter impulses
+      if ((rngL & 0x3FFu) == 0u) sL += wL * 0.35f;
+      if ((rngR & 0x3FFu) == 0u) sR += wR * 0.35f;
+      lpL = lpL * 0.60f + sL * 0.40f;
+      lpR = lpR * 0.60f + sR * 0.40f;
+      hpL = hpL * 0.992f + lpL * 0.008f;
+      hpR = hpR * 0.992f + lpR * 0.008f;
+      tmpL[i] = lpL - hpL;
+      tmpR[i] = lpR - hpR;
+    }
+    g_rainPcm.resize(nFrames * 2u);
+    for (uint32_t i = 0; i < nFrames; ++i) {
+      float outL = tmpL[i], outR = tmpR[i];
+      if (i < xfade) {
+        float w = static_cast<float>(i) / static_cast<float>(xfade);
+        outL = outL * w + tmpL[nFrames + i] * (1.0f - w);
+        outR = outR * w + tmpR[nFrames + i] * (1.0f - w);
+      }
+      int32_t iL = static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, outL * 1.45f)) * 32000.0f);
+      int32_t iR = static_cast<int32_t>(std::max(-1.0f, std::min(1.0f, outR * 1.45f)) * 32000.0f);
+      g_rainPcm[i * 2u + 0u] = static_cast<int16_t>(iL);
+      g_rainPcm[i * 2u + 1u] = static_cast<int16_t>(iR);
+    }
+  }
+  // 2. Synthesize 2 distinct 6.0-second deep earth-shaking stereo rolling thunderclaps (if no thunder WAVs)
+  if (g_thunderPcm.empty()) {
+    g_thunderPcm.resize(2);
+    for (int var = 0; var < 2; ++var) {
+    const uint32_t nFrames = sr * 6u;
+    std::vector<float> bufL(nFrames, 0.0f), bufR(nFrames, 0.0f);
+    uint32_t rngL = (var == 0) ? 0x55AA1337u : 0xCAFEBABEu;
+    uint32_t rngR = (var == 0) ? 0xDEADBEEFu : 0x77119933u;
+    auto nextF = [](uint32_t &s) -> float {
+      s = s * 1664525u + 1013904223u;
+      return static_cast<float>(static_cast<int32_t>(s) >> 8) * (1.0f / 8388608.0f);
+    };
+    float brL = 0.0f, brR = 0.0f;
+    float subL = 0.0f, subR = 0.0f;
+    float midL = 0.0f, midR = 0.0f;
+    float crkL = 0.0f, crkR = 0.0f;
+    float f1 = (var == 0) ? 2.1f : 2.7f;
+    float f2 = (var == 0) ? 3.7f : 4.4f;
+    float maxAbs = 1e-5f;
+    for (uint32_t i = 0; i < nFrames; ++i) {
+      float t = static_cast<float>(i) / static_cast<float>(sr);
+      float wL = nextF(rngL);
+      float wR = nextF(rngR);
+      // True integrated brown noise for massive sub-bass rumble (30-120 Hz)
+      brL = brL * 0.9965f + wL * 0.06f;
+      brR = brR * 0.9965f + wR * 0.06f;
+      subL += 0.014f * (brL - subL);
+      subR += 0.014f * (brR - subR);
+      // Warm low-mid thunder body (100-350 Hz)
+      midL += 0.045f * (brL - midL);
+      midR += 0.045f * (brR - midR);
+      // Softly filtered air-rip thunderclap attack (no tinny high clicks!)
+      crkL += 0.10f * (wL - crkL);
+      crkR += 0.10f * (wR - crkR);
+      float clapEnv = std::exp(-t * 4.5f) * (0.65f + 0.35f * std::sin(t * 24.0f));
+      // Rolling multi-peak thunder envelope (booms at 0.05s, 0.42s, 1.05s, long deep tail)
+      float boom0 = std::min(1.0f, t * 28.0f) * std::exp(-t * 1.4f);
+      float boom1 = (t > 0.32f) ? std::min(1.0f, (t - 0.32f) * 14.0f) * std::exp(-(t - 0.32f) * 0.95f) * 0.85f : 0.0f;
+      float boom2 = (t > 0.90f) ? std::min(1.0f, (t - 0.90f) * 8.0f) * std::exp(-(t - 0.90f) * 0.55f) * 0.65f : 0.0f;
+      float swellL = 0.62f + 0.38f * std::sin(t * f1 + 0.3f) * std::cos(t * f2);
+      float swellR = 0.62f + 0.38f * std::sin(t * f1 + 1.7f) * std::cos(t * f2 + 0.9f);
+      float envL = (boom0 + boom1 + boom2) * swellL;
+      float envR = (boom0 + boom1 + boom2) * swellR;
+      float fadeOut = (t > 5.0f) ? std::max(0.0f, (6.0f - t)) : 1.0f;
+      // Add subtle 52 Hz sub-pressure boom on initial clap
+      float subBoom = std::sin(t * 6.2831853f * (56.0f - 18.0f * std::min(1.0f, t))) * std::exp(-t * 2.8f) * 0.30f;
+      float sL = (subL * 2.4f * envL + midL * 1.15f * envL + crkL * 0.22f * clapEnv + subBoom) * fadeOut;
+      float sR = (subR * 2.4f * envR + midR * 1.15f * envR + crkR * 0.22f * clapEnv + subBoom) * fadeOut;
+      bufL[i] = sL;
+      bufR[i] = sR;
+    }
+    // Cross-stereo canyon delay reflections so thunder rolls across the sky!
+    const uint32_t d1 = sr * 140u / 1000u;
+    const uint32_t d2 = sr * 310u / 1000u;
+    const uint32_t d3 = sr * 560u / 1000u;
+    for (uint32_t i = d3; i < nFrames; ++i) {
+      bufL[i] += bufR[i - d1] * 0.38f + bufL[i - d2] * 0.28f + bufR[i - d3] * 0.20f;
+      bufR[i] += bufL[i - d1] * 0.38f + bufR[i - d2] * 0.28f + bufL[i - d3] * 0.20f;
+    }
+    for (uint32_t i = 0; i < nFrames; ++i) {
+      maxAbs = std::max(maxAbs, std::max(std::fabs(bufL[i]), std::fabs(bufR[i])));
+    }
+    float norm = 0.95f / maxAbs;
+    g_thunderPcm[var].resize(nFrames * 2u);
+    for (uint32_t i = 0; i < nFrames; ++i) {
+      float oL = std::tanh(bufL[i] * norm * 1.45f);
+      float oR = std::tanh(bufR[i] * norm * 1.45f);
+      g_thunderPcm[var][i * 2u + 0u] = static_cast<int16_t>(oL * 31500.0f);
+      g_thunderPcm[var][i * 2u + 1u] = static_cast<int16_t>(oR * 31500.0f);
+    }
+    }
+  }
+}
+
+void PlayWolfHowl(float panNeg1To1, float volume01) {
+  std::lock_guard<std::mutex> lk(g_xaMtx);
+  if (!g_xa2 || !g_master)
+    return;
+  EnsureStormBuffersSynthesized();
+  if (g_wolfPcm.empty())
+    return; // Only play wolf howl when a real recomp\audio\wolf.wav is provided!
+  if (!g_wolfVoice) {
+    WAVEFORMATEX wf{};
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = 2;
+    wf.nSamplesPerSec = 48000;
+    wf.wBitsPerSample = 16;
+    wf.nBlockAlign = 4;
+    wf.nAvgBytesPerSec = 48000 * 4;
+    if (FAILED(g_xa2->CreateSourceVoice(&g_wolfVoice, &wf, 0, 2.0f)))
+      return;
+  }
+  static uint32_t s_wIdx = 0u;
+  ++s_wIdx;
+  float pan = std::max(-1.0f, std::min(1.0f, panNeg1To1));
+  float vol = std::max(0.0f, std::min(1.0f, volume01));
+  float gL = std::sqrt(0.5f * (1.0f - pan));
+  float gR = std::sqrt(0.5f * (1.0f + pan));
+  float mat[4] = {gL, 0.0f, 0.0f, gR};
+  g_wolfVoice->Stop(0);
+  g_wolfVoice->FlushSourceBuffers();
+  g_wolfVoice->SetVolume(vol);
+  g_wolfVoice->SetFrequencyRatio(0.90f + static_cast<float>((s_wIdx * 37u) & 15u) * (0.20f / 15.0f));
+  g_wolfVoice->SetOutputMatrix(g_master, 2, 2, mat);
+  XAUDIO2_BUFFER xb{};
+  xb.AudioBytes = static_cast<UINT32>(g_wolfPcm.size() * sizeof(int16_t));
+  xb.pAudioData = reinterpret_cast<const BYTE *>(g_wolfPcm.data());
+  xb.Flags = XAUDIO2_END_OF_STREAM;
+  if (SUCCEEDED(g_wolfVoice->SubmitSourceBuffer(&xb)))
+    g_wolfVoice->Start(0);
+}
+
+void PlayThunderClap(float panNeg1To1, float volume01) {
+  std::lock_guard<std::mutex> lk(g_xaMtx);
+  if (!g_xa2 || !g_master)
+    return;
+  EnsureStormBuffersSynthesized();
+  if (!g_thunderVoice) {
+    WAVEFORMATEX wf{};
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = 2;
+    wf.nSamplesPerSec = 48000;
+    wf.wBitsPerSample = 16;
+    wf.nBlockAlign = 4;
+    wf.nAvgBytesPerSec = 48000 * 4;
+    if (FAILED(g_xa2->CreateSourceVoice(&g_thunderVoice, &wf, 0, 2.0f)))
+      return;
+  }
+  if (g_thunderPcm.empty())
+    return;
+  static uint32_t s_tIdx = 0u;
+  size_t var = static_cast<size_t>(s_tIdx++) % g_thunderPcm.size();
+  float pan = std::max(-1.0f, std::min(1.0f, panNeg1To1));
+  float vol = std::max(0.0f, std::min(1.0f, volume01));
+  float gL = std::sqrt(0.5f * (1.0f - pan));
+  float gR = std::sqrt(0.5f * (1.0f + pan));
+  float mat[4] = {gL, 0.0f, 0.0f, gR};
+  g_thunderVoice->Stop(0);
+  g_thunderVoice->FlushSourceBuffers();
+  g_thunderVoice->SetVolume(vol);
+  g_thunderVoice->SetFrequencyRatio(0.94f + static_cast<float>((s_tIdx * 73u) & 31u) * (0.12f / 31.0f));
+  g_thunderVoice->SetOutputMatrix(g_master, 2, 2, mat);
+  XAUDIO2_BUFFER xb{};
+  xb.AudioBytes = static_cast<UINT32>(g_thunderPcm[var].size() * sizeof(int16_t));
+  xb.pAudioData = reinterpret_cast<const BYTE *>(g_thunderPcm[var].data());
+  xb.Flags = XAUDIO2_END_OF_STREAM;
+  if (SUCCEEDED(g_thunderVoice->SubmitSourceBuffer(&xb)))
+    g_thunderVoice->Start(0);
+}
+
+void SetStormRainAudio(float intensity01) {
+  std::lock_guard<std::mutex> lk(g_xaMtx);
+  if (!g_xa2 || !g_master)
+    return;
+  float vol = std::max(0.0f, std::min(1.0f, intensity01)) * 0.28f;
+  if (vol < 0.004f) {
+    if (g_rainVoice && g_lastRainVol > 0.0f) {
+      g_rainVoice->SetVolume(0.0f);
+      g_rainVoice->Stop(0);
+      g_lastRainVol = 0.0f;
+    }
+    return;
+  }
+  EnsureStormBuffersSynthesized();
+  if (!g_rainVoice) {
+    WAVEFORMATEX wf{};
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = 2;
+    wf.nSamplesPerSec = 48000;
+    wf.wBitsPerSample = 16;
+    wf.nBlockAlign = 4;
+    wf.nAvgBytesPerSec = 48000 * 4;
+    if (FAILED(g_xa2->CreateSourceVoice(&g_rainVoice, &wf, 0, 2.0f)))
+      return;
+    XAUDIO2_BUFFER xb{};
+    xb.AudioBytes = static_cast<UINT32>(g_rainPcm.size() * sizeof(int16_t));
+    xb.pAudioData = reinterpret_cast<const BYTE *>(g_rainPcm.data());
+    xb.LoopCount = XAUDIO2_LOOP_INFINITE;
+    if (FAILED(g_rainVoice->SubmitSourceBuffer(&xb)))
+      return;
+  }
+  if (g_lastRainVol <= 0.0f)
+    g_rainVoice->Start(0);
+  if (std::fabs(vol - g_lastRainVol) > 0.005f) {
+    g_rainVoice->SetVolume(vol);
+    g_lastRainVol = vol;
+  }
 }
 
 } // namespace xaudio2_bridge

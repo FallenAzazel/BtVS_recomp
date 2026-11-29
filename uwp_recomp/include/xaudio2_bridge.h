@@ -44,5 +44,10 @@ void SetStreamVolume(uint32_t handle, int32_t dsVolHundredthsDb);
 void PauseStream(uint32_t handle, bool paused);
 uint32_t GetStreamQueuedCount(uint32_t handle);
 
+// Procedural Storm FX Audio (synchronized thunder claps, wolf howls & ambient rain)
+void PlayThunderClap(float panNeg1To1 = 0.0f, float volume01 = 0.78f);
+void PlayWolfHowl(float panNeg1To1 = 0.0f, float volume01 = 0.34f);
+void SetStormRainAudio(float intensity01);
+
 } // namespace xaudio2_bridge
 } // namespace uwp_recomp
